@@ -45,8 +45,11 @@ function open(dbPath) {
   return db;
 }
 
+let insertStmt = null;
+
 function insertSearch(row) {
-  const stmt = db.prepare(`INSERT INTO searches
+  if (!insertStmt) {
+    insertStmt = db.prepare(`INSERT INTO searches
     (query, normalized_query, product_key, product_key_confidence, winner_name,
      winner_price_cents, winner_price_display, winner_currency, winner_url, winner_shop,
      winner_is_us_import, price_min_cents, price_max_cents,
@@ -55,7 +58,8 @@ function insertSearch(row) {
      @winner_price_cents, @winner_price_display, @winner_currency, @winner_url, @winner_shop,
      @winner_is_us_import, @price_min_cents, @price_max_cents,
      @all_results_json, @result_count, @source, @model, @duration_ms, @error)`);
-  return stmt.run(row).lastInsertRowid;
+  }
+  return insertStmt.run(row).lastInsertRowid;
 }
 
 /** Tiefst- und Höchstpreis je Produkt über alle bisherigen Suchen (fürs Preisgefühl). */
@@ -74,15 +78,20 @@ function getPriceStats(productKey) {
 
 function getHistory(limit, q) {
   const lim = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 500);
-  if (q) {
-    return db.prepare(`SELECT id, query, normalized_query, winner_name, winner_price_display,
-        winner_shop, source, duration_ms, created_at
-      FROM searches WHERE query LIKE ? OR normalized_query LIKE ? OR winner_name LIKE ?
-      ORDER BY created_at DESC LIMIT ?`).all(`%${q}%`, `%${q}%`, `%${q}%`, lim);
+  const term = String(q == null ? "" : q).trim();
+  const cols = `id, query, normalized_query, winner_name, winner_price_display,
+      winner_shop, source, duration_ms, created_at, error`;
+  if (term) {
+    // LIKE-Sonderzeichen im Suchbegriff escapen, sonst matcht "%" alles
+    // und "_" genau ein beliebiges Zeichen.
+    const escTerm = "%" + term.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
+    return db.prepare(`SELECT ${cols}
+      FROM searches WHERE query LIKE ? ESCAPE '\\' OR normalized_query LIKE ? ESCAPE '\\'
+        OR winner_name LIKE ? ESCAPE '\\'
+      ORDER BY created_at DESC, id DESC LIMIT ?`).all(escTerm, escTerm, escTerm, lim);
   }
-  return db.prepare(`SELECT id, query, normalized_query, winner_name, winner_price_display,
-      winner_shop, source, duration_ms, created_at
-    FROM searches ORDER BY created_at DESC LIMIT ?`).all(lim);
+  return db.prepare(`SELECT ${cols}
+    FROM searches ORDER BY created_at DESC, id DESC LIMIT ?`).all(lim);
 }
 
 function getById(id) {

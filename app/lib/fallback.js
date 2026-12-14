@@ -11,7 +11,8 @@ const config = require("./config");
 async function braveSearch(query) {
   const apiKey = (config.get("BRAVE_API_KEY") || "").trim();
   if (!apiKey) return { products: [], error: "BRAVE_API_KEY nicht gesetzt" };
-  const timeoutMs = parseInt(config.get("BRAVE_TIMEOUT_MS") || "15000", 10);
+  const parsedTimeout = parseInt(config.get("BRAVE_TIMEOUT_MS") || "15000", 10);
+  const timeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 15000;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {

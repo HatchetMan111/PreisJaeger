@@ -113,15 +113,19 @@ fi
 ok "RootFS-Storage: $STORAGE"
 
 # ---------------- 4. Template ----------------
-step "Pruefe debian-12-Standard-Template auf '$TEMPLATE_STORE'"
-TPL_HAVE="$(pveam list "$TEMPLATE_STORE" 2>/dev/null | awk '/debian-12-standard/ {print $1}' | sort -V | tail -1 || true)"
+# Auf die Host-Architektur filtern: auf arm64-Hosts listet pveam auch
+# amd64-Templates (und umgekehrt) – ein fremdes Arch-Template laesst den
+# CT nie starten (klassische Grube).
+TPL_ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+step "Pruefe debian-12-Standard-Template ($TPL_ARCH) auf '$TEMPLATE_STORE'"
+TPL_HAVE="$(pveam list "$TEMPLATE_STORE" 2>/dev/null | awk -v a="_${TPL_ARCH}" '/debian-12-standard/ && index($0, a) {print $1}' | sort -V | tail -1 || true)"
 if [[ -z "$TPL_HAVE" ]]; then
-  step "Lade neuestes debian-12-Standard-Template"
+  step "Lade neuestes debian-12-Standard-Template ($TPL_ARCH)"
   pveam update
-  TPL_AVAIL="$(pveam available --section system 2>/dev/null | awk '/debian-12-standard/ {print $2}' | sort -V | tail -1)"
-  [[ -n "$TPL_AVAIL" ]] || { echo "Kein debian-12-Template verfuegbar."; exit 1; }
+  TPL_AVAIL="$(pveam available --section system 2>/dev/null | awk -v a="_${TPL_ARCH}" '/debian-12-standard/ && index($0, a) {print $2}' | sort -V | tail -1)"
+  [[ -n "$TPL_AVAIL" ]] || { echo "Kein debian-12-Template fuer Architektur $TPL_ARCH verfuegbar."; exit 1; }
   pveam download "$TEMPLATE_STORE" "$TPL_AVAIL"
-  TPL_HAVE="$(pveam list "$TEMPLATE_STORE" 2>/dev/null | awk '/debian-12-standard/ {print $1}' | sort -V | tail -1)"
+  TPL_HAVE="$(pveam list "$TEMPLATE_STORE" 2>/dev/null | awk -v a="_${TPL_ARCH}" '/debian-12-standard/ && index($0, a) {print $1}' | sort -V | tail -1)"
 fi
 [[ -n "$TPL_HAVE" ]] || { echo "Template-Auswahl fehlgeschlagen."; exit 1; }
 ok "Template: $TPL_HAVE"
@@ -143,6 +147,11 @@ else
   ok "Container erstellt und gestartet."
 fi
 
+step "Stelle sicher, dass der Container laeuft (Update-Pfad kann gestoppt sein)"
+if ! pct status "$CTID" 2>/dev/null | grep -q "running"; then
+  pct start "$CTID" || true
+fi
+
 step "Warte auf Boot + Netzwerk"
 for i in $(seq 1 30); do
   sleep 5
@@ -157,14 +166,20 @@ step "Uebertrage Setup-Script in den Container"
 SETUP_LOCAL="$(mktemp)"
 ENV_LOCAL="$(mktemp)"
 chmod 600 "$ENV_LOCAL"
-cat > "$ENV_LOCAL" <<EOF
-PORT=$PORT
-DEBUG=$DEBUG
-OPENROUTER_API_KEY=$OPENROUTER_API_KEY
-OPENROUTER_MODEL=$OPENROUTER_MODEL
-LLM_PROVIDER=$LLM_PROVIDER
-BRAVE_API_KEY=$BRAVE_API_KEY
-EOF
+# %q quoted die Werte bash-sicher: Keys/Modelle mit Leerzeichen, $ oder
+# anderen Sonderzeichen wuerden sonst beim `source` im Container brechen
+# (oder schlimmer: als Code ausgefuehrt werden).
+{
+  printf 'PORT=%q\n' "$PORT"
+  printf 'DEBUG=%q\n' "$DEBUG"
+  printf 'OPENROUTER_API_KEY=%q\n' "$OPENROUTER_API_KEY"
+  printf 'OPENROUTER_MODEL=%q\n' "$OPENROUTER_MODEL"
+  printf 'LLM_PROVIDER=%q\n' "$LLM_PROVIDER"
+  printf 'BRAVE_API_KEY=%q\n' "$BRAVE_API_KEY"
+  printf 'REPO_URL=%q\n' "$REPO"
+  printf 'REPO_BRANCH=%q\n' "$BRANCH"
+  printf 'NODE_MAJOR=%q\n' "$NODE_MAJOR"
+} > "$ENV_LOCAL"
 
 # Hinweis: bewusst quoted heredoc (keine Expansion auf dem Host).
 cat > "$SETUP_LOCAL" <<'SETUP_EOF'
@@ -179,12 +194,18 @@ source "$ENV_FILE"
 echo "==> [CT] Systempakete"
 export DEBIAN_FRONTEND=noninteractive
 export LANG=C LC_ALL=C   # stumme perl/locale-Warnungen im Debian-Template
-apt-get update
+# Klassische Grube im frischen LXC-Template: der Sandbox-User _apt kann
+# /etc/resolv.conf nicht lesen (DNS antwortet, apt ist trotzdem tot).
+# Sandbox auf root umbiegen + Resolver-Rechte pruefen (Wegwerf-CT, ok).
+mkdir -p /etc/apt/apt.conf.d
+printf 'APT::Sandbox::User "root";\n' > /etc/apt/apt.conf.d/99preisjaeger-sandbox
+chmod 0644 /etc/resolv.conf 2>/dev/null || true
+apt-get update -o Acquire::Retries=3
 apt-get install -y curl ca-certificates gnupg git python3 build-essential iproute2 openssl
 
 echo "==> [CT] Node.js 22 (NodeSource, idempotent)"
-if ! command -v node >/dev/null || ! node -v | grep -q '^v22\.'; then
-  curl -fsSL "https://deb.nodesource.com/setup_22.x" | bash -
+if ! command -v node >/dev/null || ! node -v | grep -q "^v${NODE_MAJOR:-22}\."; then
+  curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR:-22}.x" | bash -
   apt-get install -y nodejs
 fi
 node -v
@@ -201,12 +222,12 @@ NEED_BUILD=0
 if [[ -d repo/.git ]]; then
   OLD_REV="$(git -C repo rev-parse HEAD)"
   git -C repo fetch origin
-  git -C repo reset --hard "origin/main"
+  git -C repo reset --hard "origin/${REPO_BRANCH:-main}"
   NEW_REV="$(git -C repo rev-parse HEAD)"
   [[ "$OLD_REV" != "$NEW_REV" ]] && NEED_BUILD=1
 else
   rm -rf repo app repo-tmp
-  git clone --branch main --depth 1 "https://github.com/HatchetMan111/PreisJaeger.git" repo-tmp
+  git clone --branch "${REPO_BRANCH:-main}" --depth 1 "${REPO_URL:-https://github.com/HatchetMan111/PreisJaeger.git}" repo-tmp
   mv repo-tmp repo
   NEED_BUILD=1
 fi
@@ -231,9 +252,20 @@ echo "==> [CT] Playwright-Chromium passend zur installierten Playwright-Version"
 # sonst liefert die Suche still 'No results' (gelernt aus Live-Test).
 # UND: sie muessen fuer den Service-User lesbar sein. Darum eigener Pfad
 # (PLAYWRIGHT_BROWSERS_PATH, siehe systemd-Unit), nicht /root/.cache.
+# Nur (neu) installieren, wenn der Code sich geaendert hat oder noch kein
+# Browser vorhanden ist – `playwright install --with-deps` sonst bei jedem
+# Update erneut apt + Download (spart mehrere Minuten pro Re-Run).
 export PLAYWRIGHT_BROWSERS_PATH="/opt/$APP/ms-playwright"
 mkdir -p "$PLAYWRIGHT_BROWSERS_PATH"
-(cd app && npx --no-install playwright install --with-deps chromium)
+BROWSER_PRESENT=0
+if find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 -mindepth 1 -name 'chromium*' -print -quit 2>/dev/null | grep -q .; then
+  BROWSER_PRESENT=1
+fi
+if [[ "$NEED_BUILD" == "1" || "$BROWSER_PRESENT" != "1" ]]; then
+  (cd app && npx --no-install playwright install --with-deps chromium)
+else
+  echo "[CT] Chromium bereits vorhanden und Code unveraendert -> Sync uebersprungen."
+fi
 chown -R "$APP:$APP" "/opt/$APP"
 unset PLAYWRIGHT_BROWSERS_PATH
 
@@ -252,13 +284,39 @@ with open(path, "w") as f:
 PYEOF
   fi
 }
-[[ -f /opt/$APP/.env ]] || cp "app/.env.example" "/opt/$APP/.env"
+# force_set: ersetzt einen vorhandenen Zeilenwert (fuer die frische .env,
+# deren Beispielwerte vorbefuellt sind – sonst greift z. B. ein per Host-Env
+# gesetztes LLM_PROVIDER=openrouter nie, weil im Beispiel "none" steht).
+force_set() { # key value envfile
+  local key="$1" val="$2" file="$3"
+  if [[ -z "$val" ]]; then return 0; fi
+  python3 - "$key" "$val" "$file" <<'PYEOF'
+import sys
+key, val, path = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(path).read().splitlines(keepends=True)
+with open(path, "w") as f:
+    for line in lines:
+        f.write((key + "=" + val + "\n") if line.startswith(key + "=") else line)
+PYEOF
+}
+FRESH_ENV=0
+if [[ ! -f /opt/$APP/.env ]]; then
+  cp "app/.env.example" "/opt/$APP/.env"
+  FRESH_ENV=1
+fi
 set +x  # Secrets duerfen nie ins -x-Log
 fill_empty PORT "$PORT_IN" "/opt/$APP/.env"
 fill_empty OPENROUTER_API_KEY "$OPENROUTER_API_KEY" "/opt/$APP/.env"
 fill_empty OPENROUTER_MODEL "$OPENROUTER_MODEL" "/opt/$APP/.env"
 fill_empty LLM_PROVIDER "$LLM_PROVIDER" "/opt/$APP/.env"
 fill_empty BRAVE_API_KEY "$BRAVE_API_KEY" "/opt/$APP/.env"
+if [[ "$FRESH_ENV" == "1" ]]; then
+  # Frische .env: Host-Werte auch ueber Beispiel-Defaults schreiben
+  # (PORT/LLM_PROVIDER/MODELL), vorhandene .env bleibt unangetastet.
+  force_set PORT "$PORT_IN" "/opt/$APP/.env"
+  force_set OPENROUTER_MODEL "$OPENROUTER_MODEL" "/opt/$APP/.env"
+  force_set LLM_PROVIDER "$LLM_PROVIDER" "/opt/$APP/.env"
+fi
 [[ "${DEBUG:-0}" == "1" ]] && set -x
 chown "$APP:$APP" "/opt/$APP/.env"
 chmod 600 "/opt/$APP/.env"

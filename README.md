@@ -19,7 +19,28 @@ ohne Keys läuft die Kernfunktion deterministisch und ohne Cloud.
 | Health | `http://<LXC-IP>:8090/api/health` |
 | Standard-Ressourcen | 2 vCPU / 2048 MB RAM / 8 GB Disk |
 | CT-ID | immer die **nächste freie ID** (`pvesh get /cluster/nextid`), außer `--ctid` gesetzt |
-| Template | `debian-12-standard` (neuestes auf Storage `local`) |
+| Template | `debian-12-standard` (neuestes auf Storage `local`, Host-Architektur) |
+
+**Neu in v1.4.0 (Bugfix- & UI-Runde):**
+
+- **Shop-Timeout repariert:** Jeder Shop hat sein eigenes Zeitlimit und liefert
+  Teilergebnisse, statt dass nach einem Timeout alle Shops ein zweites Mal
+  starten. Max. 3 Shops parallel (RAM-Schutz auf dem 2-GB-LXC).
+- **Preissieger mit Relevanz:** Billiges Zubehör (z. B. Wandhalterung statt
+  Gerät) oder fremde Produkte gewinnen nicht mehr gegen das eigentliche
+  Angebot; Zubehör-Treffer sind in der UI markiert.
+- **Eine Suche gleichzeitig** (Server gibt sonst HTTP 409), Preisbereich wird
+  validiert (ungültig/Min > Max → klare Fehlermeldung statt stillem Ignorieren).
+- **UI:** Treffer nach Preis sortiert mit Preissieger-Badge, Shop-Fehler und
+  Timeouts werden angezeigt, Verlauf mit lesbaren Daten, Fehler-/Zubehör-Badges,
+  Live-Filter (Enter/Tippen), Export respektiert den Filter, Stop-Button-Race
+  behoben, responsive Layout.
+- **Einstellungen:** Werte werden serverseitig geprüft (kaputte Timeouts
+  brechen keine Suche mehr), Modell-Liste kann mit dem noch nicht
+  gespeicherten Key geladen werden, Fehler beim Speichern werden angezeigt.
+- **Installer:** Template nach Host-Architektur, gestoppte CTs werden im
+  Update-Pfad gestartet, apt-Sandbox-Fix, frische `.env` übernimmt
+  Host-Werte (Modell/Provider/Port), Chromium-Sync nur bei neuem Code.
 
 ## 1. Installation (Einzeiler, auf dem Proxmox-Host als root)
 
@@ -84,7 +105,9 @@ Erwartete Schlussausgabe (Beispiel):
    Läuft **ohne Keys** (lokal, regelbasiert). Optional Min-/Max-Preis setzen
    (leer = nur günstigster Preis insgesamt); laufende Suche per **Stoppen**
    abbrechen (Server-Lauf landet ggf. trotzdem im Verlauf).
-2. Ergebnis: Preissieger-Badge, alle Treffer mit Preis/Shop/Link, Zusammenfassung.
+2. Ergebnis: Preissieger-Badge, alle Treffer nach Preis sortiert (Gewinner
+   markiert, Zubehör-/USA-Import-Badges) mit Preis/Shop/Link, Zusammenfassung.
+   Shop-Fehler und Timeouts stehen als Hinweisbox über der Liste.
 3. **Bestpreis-Box**: „Neuer Bestpreis!" oder Tiefstpreis + Höchstpreis mit
    Datum und Anzahl Suchen – fürs Preisgefühl. Matching per ASIN (exakt)
    bzw. Produktname („vermutlich gleiches Produkt").
@@ -146,8 +169,10 @@ PreisJaeger/
 │   ├── lib/llm.js               # LLM-Abstraktion: none (Standard) oder openrouter
 │   ├── lib/fallback.js          # Brave-Fallback bei 0 Treffern (opt-in)
 │   ├── public/                  # Web UI (Suche + Verlauf, deutsch)
+│   ├── test/                    # node:test (Preise, Preissieger, DB, Config)
 │   ├── package.json
 │   └── .env.example
+├── harness/run.sh               # Syntax + Unit-Tests + HTTP-Smoke
 └── README.md                    # diese Datei
 ```
 
@@ -173,8 +198,9 @@ PreisJaeger/
   Shop-Auswahl begrenzen (weniger parallele Browser-Kontexte).
 - **DHCP-Hinweis:** Ändert sich die Container-IP, Bookmarks anpassen oder
   DHCP-Reservierung/statische IP einrichten.
-- **Bekannte Einschränkung V1:** reiner Preisvergleich – günstiges Zubehör
-  (z. B. Wandhalterung statt Gerät) kann als Preissieger gewinnen. Roadmap:
-  Relevanz-Scoring (Titel-Match) + Preisalarm.
+- **Preissieger-Logik:** Relevanz (Titel-Match zur Anfrage) und Zubehör-Erkennung
+  (Halterung, Hülle, Kabel …) gehen vor dem reinen Preis: Ein Zubehör-Treffer
+  gewinnt nur, wenn es kein Gerät-Angebot gibt – dann ist er markiert.
+  Es bleibt eine Heuristik, kein Garant.
 - **Rechtliches:** nur lesende Recherche, kein Kauf; Shop-ToS beachten.
 - **Roadmap:** Firecrawl als zweite Fallback-Stufe, EAN-Matching, Preisalarm.

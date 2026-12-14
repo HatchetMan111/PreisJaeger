@@ -10,13 +10,20 @@ const config = require("./config");
 
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 
+/** Sichere Ganzzahl: kaputte Config-Werte fallen auf den Default zurueck. */
+function safeInt(v, def, lo, hi) {
+  const n = parseInt(v, 10);
+  if (!Number.isFinite(n)) return def;
+  return Math.min(Math.max(n, lo), hi);
+}
+
 function cfg() {
   return {
     provider: (config.get("LLM_PROVIDER") || "none").toLowerCase(),
     apiKey: config.get("OPENROUTER_API_KEY") || "",
     model: config.get("OPENROUTER_MODEL") || "openai/gpt-4o-mini",
-    maxTokens: parseInt(config.get("OPENROUTER_MAX_TOKENS") || "400", 10),
-    timeoutMs: parseInt(config.get("OPENROUTER_TIMEOUT_MS") || "20000", 10),
+    maxTokens: safeInt(config.get("OPENROUTER_MAX_TOKENS"), 400, 50, 8000),
+    timeoutMs: safeInt(config.get("OPENROUTER_TIMEOUT_MS"), 20000, 1000, 120000),
   };
 }
 
@@ -27,10 +34,15 @@ function modelName() {
 
 async function openrouterChat(system, user) {
   const c = cfg();
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), c.timeoutMs);
   let lastErr = null;
+  // Pro Versuch ein eigener AbortController + Timer: der alte Code teilte
+  // sich einen Timer ueber beide Versuche – nach einem Timeout war das
+  // Signal bereits abgebrochen, der "Retry" konnte gar nicht mehr senden.
+  // Wiederholt wird nur bei transienten Fehlern (Netz/5xx/429), nicht bei
+  // 4xx (z. B. ungueltiger Key wuerde sonst doppelt so lange dauern).
   for (let attempt = 0; attempt < 2; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), c.timeoutMs);
     try {
       const res = await fetch(OPENROUTER_URL, {
         method: "POST",
@@ -50,8 +62,12 @@ async function openrouterChat(system, user) {
           ],
         }),
       });
-      clearTimeout(timer);
-      if (!res.ok) throw new Error("OpenRouter HTTP " + res.status);
+      if (!res.ok) {
+        const hint = await readErrorHint(res);
+        const err = new Error("OpenRouter HTTP " + res.status + hint);
+        err.status = res.status;
+        throw err;
+      }
       const data = await res.json();
       const text = data.choices && data.choices[0] && data.choices[0].message
         ? String(data.choices[0].message.content || "").trim()
@@ -60,10 +76,25 @@ async function openrouterChat(system, user) {
       return text;
     } catch (err) {
       lastErr = err;
+      const status = err.status || 0;
+      const transient = !status || status >= 500 || status === 429;
+      if (!transient || attempt === 1) throw err;
+    } finally {
+      clearTimeout(timer);
     }
   }
-  clearTimeout(timer);
   throw lastErr;
+}
+
+/** Fehlertext aus einer OpenRouter-Fehlerantwort lesen (kurz, fuer die UI). */
+async function readErrorHint(res) {
+  try {
+    const data = await res.json();
+    const msg = data && data.error && (data.error.message || data.error.code);
+    return msg ? ": " + String(msg).slice(0, 120) : "";
+  } catch (err) {
+    return "";
+  }
 }
 
 function ruleNormalize(query) {
@@ -110,49 +141,39 @@ async function summarize({ query, winner, count, isNewBest, best }) {
   }
 }
 
-/** Prueft einen OpenRouter-Key (fuer den Key-Test in den Einstellungen). */
-async function testKey(apiKey) {
+/** GET /models mit gegebenem (oder gespeichertem) Key; gemeinsamer Pfad fuer Test + Liste. */
+async function fetchModels(apiKey, timeoutMs) {
   const key = (apiKey || cfg().apiKey || "").trim();
-  if (!key) throw new Error("Kein API-Key vorhanden");
+  if (!key) throw new Error("Kein API-Key vorhanden – erst Key eintragen (und speichern)");
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15000);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs || 20000);
   try {
     const res = await fetch("https://openrouter.ai/api/v1/models", {
       signal: ctrl.signal,
       headers: { Authorization: "Bearer " + key },
     });
-    clearTimeout(timer);
     if (!res.ok) throw new Error("OpenRouter HTTP " + res.status + " (Key ungueltig?)");
     const data = await res.json();
-    return { ok: true, models: Array.isArray(data.data) ? data.data.length : 0 };
-  } catch (err) {
+    return Array.isArray(data.data) ? data.data : [];
+  } finally {
     clearTimeout(timer);
-    throw err;
   }
 }
 
-/** Modell-Liste von OpenRouter (fuer das Dropdown in den Einstellungen). */
-async function listModels() {
-  const key = (cfg().apiKey || "").trim();
-  if (!key) throw new Error("Kein API-Key gespeichert – erst Key eintragen und speichern");
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 20000);
-  try {
-    const res = await fetch("https://openrouter.ai/api/v1/models", {
-      signal: ctrl.signal,
-      headers: { Authorization: "Bearer " + key },
-    });
-    clearTimeout(timer);
-    if (!res.ok) throw new Error("OpenRouter HTTP " + res.status + " (Key ungueltig?)");
-    const data = await res.json();
-    return (Array.isArray(data.data) ? data.data : []).map((m) => ({
-      id: m.id,
-      name: m.name || m.id,
-    }));
-  } catch (err) {
-    clearTimeout(timer);
-    throw err;
-  }
+/** Prueft einen OpenRouter-Key (fuer den Key-Test in den Einstellungen). */
+async function testKey(apiKey) {
+  const models = await fetchModels(apiKey, 15000);
+  return { ok: true, models: models.length };
+}
+
+/**
+ * Modell-Liste von OpenRouter (fuer das Dropdown in den Einstellungen).
+ * `apiKey` darf der gerade eingetippte, noch nicht gespeicherte Key sein –
+ * sonst muss man erst speichern, um ueberhaupt Modelle laden zu koennen.
+ */
+async function listModels(apiKey) {
+  const models = await fetchModels(apiKey, 20000);
+  return models.map((m) => ({ id: m.id, name: m.name || m.id }));
 }
 
 module.exports = { normalize, summarize, modelName, testKey, listModels };

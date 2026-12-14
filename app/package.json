@@ -1,6 +1,6 @@
 {
   "name": "preisjaeger-app",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Lokale Preisrecherche: Produktsuche ueber mehrere Shops, Preissieger, Verlauf und historischer Bestpreis.",
   "main": "server.js",
   "license": "MIT",
@@ -8,7 +8,8 @@
     "node": ">=20"
   },
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test --test-force-exit test/*.test.js"
   },
   "dependencies": {
     "better-sqlite3": "^11.10.0",
